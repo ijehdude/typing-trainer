@@ -23,6 +23,10 @@ export interface PlanInput {
   stageByPattern?: Readonly<Record<string, Stage>>;
   /** Ladder entry point for patterns with no history (see `stageFloorForWpm`). */
   stageFloor?: Stage;
+  /** The user's weakest keys, practised while no finding is confirmed yet. */
+  weakKeys?: readonly string[];
+  /** On-screen keyboard during practice; people still learning keys get a faint one. */
+  visibility?: VisibilityMode;
   profile: TypingProfileId;
   seed: number;
   mode?: TrainingMode;
@@ -58,7 +62,8 @@ export function planSession(input: PlanInput, cfg: EngineConfig = CONFIG): Sessi
   // Cold start: no diagnosis yet — train broad common patterns; the session
   // itself gathers the data the model needs (PRD §12.2 acceptance).
   const coldTargets = commonBigrams(8);
-  const primaryTargets = patternsOf(primary, coldTargets.slice(0, 4));
+  const weakKeys = primary === null ? (input.weakKeys ?? []).slice(0, 4) : [];
+  const primaryTargets = weakKeys.length > 0 ? [...weakKeys] : patternsOf(primary, coldTargets.slice(0, 4));
   const secondaryTargets = patternsOf(secondary, coldTargets.slice(4, 8));
   const srsTargets = (input.srsQueue ?? []).map((q) => q.pattern).filter((p) => p.length <= 3);
   if (srsTargets.length > 0) {
@@ -80,7 +85,7 @@ export function planSession(input: PlanInput, cfg: EngineConfig = CONFIG): Sessi
       minutes,
       stage,
       targets,
-      visibility: opts.visibility ?? 'keyboard_hidden',
+      visibility: opts.visibility ?? (kind === 'test' ? 'keyboard_hidden' : input.visibility ?? 'keyboard_hidden'),
       policy: opts.policy ?? 'free',
       scored: opts.scored ?? true,
       label: opts.label ?? defaultLabel(kind, targets),
@@ -99,8 +104,12 @@ export function planSession(input: PlanInput, cfg: EngineConfig = CONFIG): Sessi
   const len = cfg.planner.blockMinutes;
   if (probe && findings.length < 2) {
     // A probe replaces the practice minute rather than adding time (§12.4).
-    push('probe', len, entryStage, probe.patterns.filter((p) => p.length <= 3).slice(0, 2), {
-      label: 'Quick check',
+    const checked = probe.patterns.filter((p) => p.length <= 3).slice(0, 2);
+    push('probe', len, entryStage, checked, { label: `Quick check: ${checked.map(printable).join(', ')}` });
+  } else if (weakKeys.length > 0) {
+    // Words, whatever the user's level: rare letters barely occur in sentences.
+    push('target', len, cfg.content.minStage as Stage, primaryTargets, {
+      label: `Weak keys: ${weakKeys.map(printable).join(', ')}`,
     });
   } else {
     push('target', len, stageFor(primaryTargets), primaryTargets);
@@ -177,7 +186,8 @@ function defaultLabel(kind: BlockKind, targets: readonly string[]): string {
 }
 
 function printable(p: string): string {
-  return p === ' ' ? 'space' : p.length === 2 ? `${p[0]} → ${p[1]}` : p;
+  const cap = (c: string) => (c === ' ' ? 'space' : c.toUpperCase());
+  return [...p].map(cap).join(' → ');
 }
 
 // --- Mid-session re-planning (PRD §13.3) ----------------------------------

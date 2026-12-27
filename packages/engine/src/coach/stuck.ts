@@ -1,5 +1,5 @@
 import { CONFIG, type EngineConfig } from '../config';
-import type { DiagnosisSnapshot, Prescription } from '../types';
+import type { DiagnosisSnapshot, Prescription, Stage } from '../types';
 
 /**
  * Plateau detection and the "Why am I stuck?" pipeline (PRD §14.3) —
@@ -91,6 +91,8 @@ export function whyAmIStuck(input: StuckInput, cfg: EngineConfig = CONFIG): Stuc
   const s = input.snapshot;
   const causes: StuckCause[] = [];
   const wpm = s.sessionMetrics.wpmNet;
+  // Whatever the cause, the plan runs inside the one practice block (§12.2).
+  const minutes = cfg.planner.blockMinutes;
 
   // 1 — Accuracy instability under speed (the most common cause, §7.5).
   if (s.tradeoff.vControl > 0 && wpm > s.tradeoff.vControl) {
@@ -108,9 +110,10 @@ export function whyAmIStuck(input: StuckInput, cfg: EngineConfig = CONFIG): Stuc
           (accDrop !== null ? `; between your slowest and fastest stretches, accuracy falls ${accDrop.toFixed(1)}pp.` : '.'),
         estWpmCost: round1(cost),
         prescription: {
+          title: 'Accuracy first', policy: 'strict',
           findingCause: 'accuracy_instability', blockKind: 'target', stage: 4, targets: [],
-          minutes: 5, visibility: 'keyboard_hidden', sessions: 5,
-          note: `Precision blocks paced at ${Math.max(20, Math.round(s.tradeoff.vControl - 5))} WPM — rebuild the ceiling from below.`,
+          minutes, visibility: 'keyboard_hidden', sessions: 5,
+          note: `A wrong key stops the caret. Settle at about ${Math.max(20, Math.round(s.tradeoff.vControl - 5))} WPM and rebuild the ceiling from below.`,
         },
       });
     }
@@ -124,11 +127,12 @@ export function whyAmIStuck(input: StuckInput, cfg: EngineConfig = CONFIG): Stuc
       detail: f.evidence,
       estWpmCost: f.estWpmCost,
       prescription: {
+        title: f.label,
         findingCause: f.cause, blockKind: 'target',
-        stage: f.cause.startsWith('finger') ? 1 : 0,
+        stage: cfg.content.minStage as Stage,
         targets: f.patterns.slice(0, 4).filter((p) => p.length <= 3),
-        minutes: 8, visibility: 'keyboard_hidden', sessions: 5,
-        note: `8 minutes of targeted drills laddering into words, for your next 5 sessions.`,
+        minutes, visibility: 'keyboard_hidden', sessions: 5,
+        note: 'Real words chosen for these patterns, moving up to sentences as they get clean.',
       },
     });
   }
@@ -142,9 +146,10 @@ export function whyAmIStuck(input: StuckInput, cfg: EngineConfig = CONFIG): Stuc
       detail: `Consistency ${Math.round(s.sessionMetrics.consistency)} vs rhythm ${Math.round(s.sessionMetrics.rhythm)}: you are fast in flashes and hesitating between them (${round1(s.sessionMetrics.hesitationRate)} hesitations per 100 keys).`,
       estWpmCost: round1(Math.min(6, rhythmGap * 0.15)),
       prescription: {
+        title: 'Even pace',
         findingCause: 'rhythm_collapse', blockKind: 'target', stage: 3, targets: [],
-        minutes: 5, visibility: 'text_faded', sessions: 4,
-        note: 'Paced blocks slightly below your burst speed to smooth the stalls.',
+        minutes, visibility: 'text_faded', sessions: 4,
+        note: 'Common words with the text ahead faded. Aim for one steady beat, a little below your burst speed.',
       },
     });
   }
@@ -158,9 +163,10 @@ export function whyAmIStuck(input: StuckInput, cfg: EngineConfig = CONFIG): Stuc
       detail: `You corrected ${round1(s.sessionMetrics.backspaceRate)} times per 100 characters; the time cost is ~${pct}% of the session.`,
       estWpmCost: round1(wpm * s.sessionMetrics.correctionTimePct),
       prescription: {
+        title: 'No going back', policy: 'strict',
         findingCause: 'backspace_overhead', blockKind: 'target', stage: 2, targets: [],
-        minutes: 5, visibility: 'keyboard_hidden', sessions: 4,
-        note: 'Strict-mode precision blocks: errors stop the caret until corrected.',
+        minutes, visibility: 'keyboard_hidden', sessions: 4,
+        note: 'A wrong key stops the caret until the right one is pressed, so there is nothing to go back for.',
       },
     });
   }
@@ -175,9 +181,10 @@ export function whyAmIStuck(input: StuckInput, cfg: EngineConfig = CONFIG): Stuc
       detail: `Your punctuation control scores ${Math.round(s.skillProfile.punctuation)} against ${Math.round(s.skillProfile.speed)} for raw speed — every sentence pays the difference.`,
       estWpmCost: round1(Math.min(5, classGap * 0.12)),
       prescription: {
-        findingCause: 'class_gap', blockKind: 'target', stage: 2,
-        targets: [',', '.', ';', "'"], minutes: 6, visibility: 'keyboard_hidden', sessions: 5,
-        note: 'The Fluency punctuation unit, pulled forward.',
+        title: 'Punctuation',
+        findingCause: 'class_gap', blockKind: 'target', stage: 5,
+        targets: [',', '.', ';', "'"], minutes, visibility: 'keyboard_hidden', sessions: 5,
+        note: 'Whole passages chosen for their commas, quotes and apostrophes.',
       },
     });
   }
@@ -193,9 +200,10 @@ export function whyAmIStuck(input: StuckInput, cfg: EngineConfig = CONFIG): Stuc
         detail: `${Math.round(wpmHidden)} WPM hidden vs ${Math.round(wpmVisible)} visible — a ${gapPct}% gap. This pattern is consistent with visual anchoring.`,
         estWpmCost: round1((wpmVisible - wpmHidden) * 0.6),
         prescription: {
+          title: 'Eyes on the text',
           findingCause: 'visual_dependence', blockKind: 'target', stage: 2, targets: [],
-          minutes: 5, visibility: 'keyboard_faded', sessions: 6,
-          note: 'The fading protocol: visible → faded → hidden, one step per 3 clean sessions.',
+          minutes, visibility: 'keyboard_faded', sessions: 6,
+          note: 'The board stays on screen but faded: enough to confirm a key, too faint to read from.',
         },
       });
     }
@@ -209,9 +217,10 @@ export function whyAmIStuck(input: StuckInput, cfg: EngineConfig = CONFIG): Stuc
       detail: 'Motor consolidation needs spaced exposures: 3+ short sessions a week beat one long one.',
       estWpmCost: 2,
       prescription: {
+        title: 'Steady practice',
         findingCause: 'practice_volume', blockKind: 'target', stage: 4, targets: [],
-        minutes: 12, visibility: 'keyboard_hidden', sessions: 5,
-        note: '12 minutes a day, 5 days — volume first, intensity later.',
+        minutes, visibility: 'keyboard_hidden', sessions: 5,
+        note: `A ${cfg.planner.sessionMinutes}-minute session on ${cfg.stuck.minSessionsPerWeek} or more days a week. Volume first, intensity later.`,
       },
     });
   }
@@ -219,7 +228,8 @@ export function whyAmIStuck(input: StuckInput, cfg: EngineConfig = CONFIG): Stuc
   causes.sort((a, b) => b.estWpmCost - a.estWpmCost);
   return {
     plateau: detectPlateau(input.history, cfg),
-    currentWpm: wpm,
+    // The number shown to the user is always the speed test (§12.2).
+    currentWpm: input.history[input.history.length - 1]?.wpm ?? wpm,
     rawWpm: s.sessionMetrics.wpmRaw,
     causes,
   };

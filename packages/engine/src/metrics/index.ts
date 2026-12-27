@@ -1,6 +1,6 @@
 import { CONFIG, type EngineConfig } from '../config';
 import type { AnalyzedBlock } from '../capture/analyze';
-import type { AnalyzedKeystroke } from '../types';
+import type { AnalyzedKeystroke, Keystroke } from '../types';
 
 /** Net WPM: (correctChars / 5) / activeMinutes (PRD Appendix A). */
 export function netWpm(correctChars: number, activeMs: number): number {
@@ -25,20 +25,59 @@ export function meanIkiMsFromWpm(wpm: number): number {
   return (12 / wpm) * 1000;
 }
 
+/** The fields position-based metrics need; raw and analyzed strokes both fit. */
+type PositionStroke = Pick<Keystroke, 'index' | 'correct' | 'isCorrection'>;
+
+/**
+ * Characters standing correct at the end of a block — the numerator of net
+ * WPM. Counting correct *keydowns* instead would credit a letter twice when
+ * it is deleted and retyped, so heavy correctors would read faster than they
+ * are. A correction clears its position and everything after it.
+ */
+export function settledCorrectChars(keystrokes: readonly PositionStroke[]): number {
+  const state: boolean[] = [];
+  for (const ks of keystrokes) {
+    if (ks.isCorrection) state.length = Math.min(state.length, ks.index);
+    else state[ks.index] = ks.correct;
+  }
+  let n = 0;
+  for (const ok of state) if (ok) n++;
+  return n;
+}
+
+/** First-attempt outcomes for ONE block (positions restart at 0 per block). */
+export function firstAttempts(
+  keystrokes: readonly PositionStroke[],
+): { correct: number; total: number } {
+  const seen = new Set<number>();
+  let correct = 0;
+  for (const ks of keystrokes) {
+    if (ks.isCorrection || seen.has(ks.index)) continue;
+    seen.add(ks.index);
+    if (ks.correct) correct++;
+  }
+  return { correct, total: seen.size };
+}
+
 /**
  * First-attempt accuracy (PRD §6.4, Appendix A): errors are counted at first
- * attempt on each position regardless of later correction.
+ * attempt on each position regardless of later correction. Single block only.
  */
-export function firstAttemptAccuracy(keystrokes: readonly AnalyzedKeystroke[]): number {
-  const firstAttempt = new Map<number, boolean>();
-  for (const ks of keystrokes) {
-    if (ks.isCorrection) continue;
-    if (!firstAttempt.has(ks.index)) firstAttempt.set(ks.index, ks.correct);
-  }
-  if (firstAttempt.size === 0) return 1;
+export function firstAttemptAccuracy(keystrokes: readonly PositionStroke[]): number {
+  const { correct, total } = firstAttempts(keystrokes);
+  return total === 0 ? 1 : correct / total;
+}
+
+/** First-attempt accuracy across blocks, each with its own position space. */
+export function sessionAccuracy(blocks: ReadonlyArray<{ keystrokes: readonly PositionStroke[] }>): number {
   let correct = 0;
-  for (const ok of firstAttempt.values()) if (ok) correct++;
-  return correct / firstAttempt.size;
+  let total = 0;
+  for (const b of blocks) {
+    const f = firstAttempts(b.keystrokes);
+    correct += f.correct;
+    total += f.total;
+  }
+  return total === 0 ? 1 : correct / total;
 }
 
 /**

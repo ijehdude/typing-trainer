@@ -4,8 +4,12 @@
  * stored on every session so historical comparisons stay honest after tuning.
  */
 
-export const ENGINE_VERSION = '0.1.0';
-export const SCORE_VERSION = 1;
+export const ENGINE_VERSION = '0.2.0';
+/**
+ * v2: net WPM counts settled characters (not retyped ones twice) and session
+ * accuracy covers every block rather than only the first.
+ */
+export const SCORE_VERSION = 2;
 
 export const CONFIG = deepFreeze({
   timing: {
@@ -178,6 +182,10 @@ export const CONFIG = deepFreeze({
     /** Lookahead buffer: visible text never mutates. §13.2 */
     lookaheadLines: 3,
     lookaheadChars: 200,
+    /** Generated at a time for targeted blocks, which may re-target mid-block. */
+    chunkChars: 220,
+    /** Untargeted blocks are generated whole: a minute at 280 WPM. */
+    fullTextChars: 1400,
   },
 
   plateau: {
@@ -231,6 +239,10 @@ export const CONFIG = deepFreeze({
     minPerLetter: 8,
     topBigrams: 60,
     minPerBigram: 4,
+    /** Each of the three parts ends at the first word boundary after this. */
+    partSeconds: 30,
+    /** Text length per prose part: 30 s at well over 200 WPM. */
+    partChars: 560,
   },
 
   coach: {
@@ -243,8 +255,96 @@ export const CONFIG = deepFreeze({
     kAnonymity: 50,
   },
 
+  /** The keyboard you build: one keycap per key, earned by measurement. §26.2 */
+  mastery: {
+    /** Clean observations of a key before it gets its first cap. */
+    minObs: 4,
+    /** And before any higher level, which claims a speed. */
+    minObsRanked: 8,
+    /** Weight of the newest observation once a key has history. */
+    ewmaAlpha: 0.06,
+    /** Bars for levels 2, 3, 4 as [first-attempt accuracy, key speed ÷ goal]. */
+    levelBars: [[0.90, 0.60], [0.94, 0.80], [0.97, 1.0]] as ReadonlyArray<readonly [number, number]>,
+    /**
+     * A level once reached is kept until accuracy falls this far below its bar,
+     * or speed below this share of it. Without slack, a key sitting on a bar
+     * would lose and re-earn the same cap every session.
+     */
+    keepAccuracySlack: 0.02,
+    keepSpeedShare: 0.92,
+    /** Used until the user has a goal of their own. */
+    defaultGoalWpm: 60,
+    /** Suggested goal: this far above the measured speed, rounded to 5. */
+    goalStepWpm: 15,
+    /** First goal for someone starting from the lessons, before any test. */
+    beginnerGoalWpm: 35,
+  },
+
+  /** The lesson path. §26.3 */
+  lessons: {
+    /** Real words an alphabet must allow before a lesson can stand on it. */
+    minWords: 8,
+    lettersPerLesson: 2,
+    meetPrompts: 14,
+    wordChars: 120,
+    flowChars: 170,
+    /** First-attempt accuracy for one, two and three marks. Speed never gates. */
+    markAccuracy: [0.90, 0.95, 0.98] as readonly number[],
+  },
+
+  /** Arcade modes. Speeds scale from the user's own measured WPM. §26.4 */
+  arcade: {
+    /** Baseline when nothing has been measured yet. */
+    defaultWpm: 35,
+    outrun: {
+      startRatio: 0.6,
+      /** Seconds for the chaser to climb from startRatio to the user's speed. */
+      rampSeconds: 35,
+      headStartChars: 18,
+      /** The chaser never falls further behind than this, so tension holds. */
+      maxLeadChars: 40,
+      graceMs: 1200,
+    },
+    downpour: {
+      lives: 3,
+      /** Levels rise with time, not words: a slow typist's run must end too. */
+      levelSeconds: 8,
+      /** Share of the user's own speed that level 1 asks for. */
+      startRatio: 0.5,
+      levelStep: 0.11,
+      fallMsStart: 10_000,
+      fallMsStep: 450,
+      fallMsMin: 4_500,
+      comboPerStep: 5,
+      maxMultiplier: 5,
+      /** Share of drops chosen for containing one of the user's weak keys. */
+      weakShare: 0.5,
+    },
+    reflex: { prompts: 30, weakWeight: 3 },
+    /** Chars of clean typing at which the flawless mode's text steps up. */
+    flawlessSteps: [80, 240] as readonly number[],
+  },
+
+  daily: {
+    /** Local calendar date of daily number 1. */
+    epoch: [2026, 12, 27] as readonly [number, number, number],
+    seed: 20261227,
+    shareBars: 10,
+  },
+
+  progress: {
+    /** A week counts toward the streak with this many practice days. §17.5 */
+    daysPerWeek: 3,
+    /** One missed week is forgiven per this many weeks, silently. §17.5 */
+    freezeEveryWeeks: 4,
+    speedMilestones: [40, 60, 80, 100, 120, 140] as readonly number[],
+    speedMilestoneAccuracy: 0.97,
+    volumeMilestones: [10_000, 50_000, 100_000, 500_000, 1_000_000] as readonly number[],
+    flawlessMilestones: [100, 250, 500] as readonly number[],
+  },
+
   ui: {
-    fontSizePx: 18,
+    fontSizePx: 26,
   },
 } as const);
 

@@ -120,7 +120,8 @@ export function firstDiagnosisMessage(args: {
   if (args.estTopCostWpm !== null && args.topCostLabel !== null && args.estTopCostWpm >= 1) {
     lines.push(`${args.topCostLabel} alone may be costing you about ${Math.round(args.estTopCostWpm)} WPM — two more sessions will confirm it.`);
   }
-  lines.push(`Here's a session that targets what we found.`);
+  // Only worth saying when something was found.
+  if (lines.length > 1) lines.push(`The first session starts there.`);
   return lines.join('\n');
 }
 

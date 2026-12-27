@@ -1,98 +1,104 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
+import { onboard, runSession, typePassage, watchErrors } from "./helpers";
 
 /**
- * The core product journey (PRD §23 Phase 1 acceptance): a brand-new user
- * reaches a personalized first diagnosis, then completes an Autopilot
- * session and gets a report. Block time budgets are capped via the e2e
- * escape hatch so the whole session runs in seconds.
+ * The core journey (PRD §23 Phase 1 acceptance): a new visitor types on the
+ * front page, gets a first diagnosis, completes a session and sees where they
+ * stand.
  */
+test("landing → set-up → first diagnosis → session → report → progress", async ({ page }) => {
+  test.setTimeout(90_000);
+  const errors = watchErrors(page);
 
-/** Type whatever the live surface currently expects; false if no surface. */
-async function typeCurrent(page: Page, chunk = 50): Promise<boolean> {
-  const next = await page
-    .evaluate((n) => {
-      const c = (window as unknown as {
-        __typing?: { targetText: string; cursorIndex: number; isDone: boolean };
-      }).__typing;
-      if (!c || c.isDone) return null;
-      return c.targetText.slice(c.cursorIndex, c.cursorIndex + n);
-    }, chunk)
-    .catch(() => null);
-  if (!next || next.length === 0) return false;
-  await page.keyboard.type(next, { delay: 8 });
-  return true;
-}
-
-test("onboarding → first diagnosis → full session → report", async ({ page }) => {
-  test.setTimeout(300_000);
+  // The front page is the product: type first, set up afterwards.
   await page.goto("/");
-  const startLink = page.getByRole("link", { name: "Start typing" });
-  await expect(startLink).toBeVisible();
-  await startLink.click();
+  await typePassage(page, { errorRate: 0 });
+  await expect(page.getByTestId("landing-result")).toContainText(/\d+ WPM at \d+\.\d% accuracy/);
+  await expect(page.getByTestId("landing-result")).toContainText("Z is still waiting");
+  await page.getByRole("link", { name: "Set up my keyboard" }).click();
+  await expect(page).toHaveURL(/onboarding/);
 
-  const calibrateBtn = page.getByRole("button", { name: "Start the calibration" });
-  await expect(calibrateBtn).toBeVisible();
-  await calibrateBtn.click();
-  await expect(page.getByTestId("typing-surface")).toBeVisible();
-  await page.getByTestId("typing-surface").click();
+  await onboard(page);
+  const diagnosis = page.getByTestId("first-diagnosis");
+  await expect(diagnosis.getByTestId("result-big")).toHaveText(/^\d+WPM$/);
+  await expect(diagnosis).toContainText(/Goal set to \d+ WPM/);
+  await expect(diagnosis.getByTestId("board-news")).toContainText(/keys? (earned|are now|is now|reached)/);
+  await expect(diagnosis.getByTestId("letter-speeds")).toContainText("Slowest letters");
 
-  // Drive all three calibration parts; typing flows across part boundaries.
-  for (let i = 0; i < 150; i++) {
-    if (await page.getByTestId("first-diagnosis").isVisible().catch(() => false)) break;
-    const typed = await typeCurrent(page);
-    if (!typed) {
-      await page.waitForTimeout(400); // between parts / analyzing
-      await page.getByTestId("typing-surface").click({ timeout: 500 }).catch(() => {});
-    }
-  }
-  await expect(page.getByTestId("first-diagnosis")).toBeVisible({ timeout: 20_000 });
-  const diagnosis = await page.getByTestId("first-diagnosis").textContent();
-  expect(diagnosis).toMatch(/You type at \d+ WPM/);
-  expect(diagnosis).toMatch(/accuracy is \d/);
+  // One fixed session shape: two 1-minute parts, and no way to choose another.
+  await page.goto("/session?minutes=10");
+  await expect(page.getByTestId("session-open")).toContainText(/1 minute[\s\S]*Speed test[\s\S]*1 minute/);
+  await runSession(page);
+  const report = page.getByTestId("session-report");
+  await expect(report.getByTestId("result-big")).toHaveText(/^\d+\.\dWPM$/);
+  await expect(report).toContainText("Your first speed test");
+  await report.getByText("Why: findings and skill profile").click();
+  await expect(report).toContainText("Overall typing skill");
 
-  // The one fixed-length session, with capped block budgets for e2e speed.
-  await page.goto("/session?blockSec=4");
-  await expect(page.getByTestId("session-open")).toBeVisible({ timeout: 20_000 });
-  const openText = await page.getByTestId("session-open").textContent();
-  expect(openText).toMatch(/Speed test/);
-  // One fixed session shape: two 1-minute blocks, no duration choice anywhere.
-  expect(openText).toMatch(/1 min[\s\S]*1 min/);
-  await page.getByRole("button", { name: "Start" }).click();
+  await page.getByRole("link", { name: "Done" }).click();
+  await expect(page.getByTestId("journey-bar")).toBeVisible();
+  await expect(page.getByTestId("start-main")).toHaveText(/Start today's session/);
 
-  // Single driver loop: type in blocks, continue at boundaries, stop at report.
-  for (let i = 0; i < 300; i++) {
-    if (await page.getByTestId("session-report").isVisible().catch(() => false)) break;
-    const boundaryBtn = page.getByRole("button", { name: /Continue|Finish session/ });
-    if (await boundaryBtn.isVisible().catch(() => false)) {
-      await expect(boundaryBtn).toBeEnabled({ timeout: 5_000 });
-      await boundaryBtn.click();
-      await page.waitForTimeout(300);
-      await page.getByTestId("typing-surface").click({ timeout: 500 }).catch(() => {});
-      continue;
-    }
-    const typed = await typeCurrent(page);
-    if (!typed) {
-      await page.waitForTimeout(400);
-      await page.getByTestId("typing-surface").click({ timeout: 500 }).catch(() => {});
-    }
-  }
+  // A second test is compared with the first, and only with it.
+  await runSession(page, 65);
+  await expect(page.getByTestId("session-report")).toContainText(/Up \d+\.\d from \d+\.\d last time/);
 
-  await expect(page.getByTestId("session-report")).toBeVisible({ timeout: 30_000 });
-  const report = await page.getByTestId("session-report").textContent();
-  expect(report).toMatch(/wpm/i);
-  expect(report).toContain("Overall typing skill");
-
-  // The home screen now has continuity: journey bar + today's workout.
-  await page.getByRole("button", { name: "Done" }).click();
-  await expect(page.getByTestId("journey-bar")).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByTestId("todays-workout")).toBeVisible();
-
-  // Dashboard renders with real data.
+  // The old address still works.
   await page.goto("/dashboard");
-  await expect(page.getByText("Typing performance")).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("Current speed")).toBeVisible();
+  await expect(page).toHaveURL(/progress/);
+  await expect(page.getByTestId("current-speed")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Milestones" })).toBeVisible();
 
-  // "Why am I stuck?" produces an actionable page even this early.
+  expect(errors).toEqual([]);
+});
+
+test("a plan from the stuck page becomes the practice minute, rules included", async ({ page }) => {
+  test.setTimeout(90_000);
+  await onboard(page);
+  await runSession(page);
   await page.goto("/stuck");
-  await expect(page.getByTestId("stuck-report")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId("stuck-report")).toBeVisible();
+  // Whichever cause ranks first for this typist, store a strict plan: that is
+  // the one whose rules are easiest to observe.
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open("typing-trainer");
+        open.onsuccess = () => {
+          const tx = open.result.transaction("kv", "readwrite");
+          tx.objectStore("kv").put({
+            key: "activePlan",
+            value: {
+              prescription: {
+                title: "No going back", policy: "strict", findingCause: "backspace_overhead", blockKind: "target",
+                stage: 2, targets: [], minutes: 1, visibility: "keyboard_hidden", note: "",
+              },
+              sessionsLeft: 4, startedAt: 0,
+            },
+          });
+          tx.oncomplete = () => (open.result.close(), resolve());
+          tx.onerror = () => reject(tx.error);
+        };
+      }),
+  );
+  await page.goto("/session");
+  await expect(page.getByTestId("session-open")).toContainText("No going back");
+  await page.getByRole("button", { name: "Start" }).click();
+  await expect(page.getByTestId("typing-surface")).toBeVisible();
+  const wrong = await page.evaluate(() => {
+    const c = (window as unknown as { __typing: { targetText: string } }).__typing;
+    return c.targetText[0] === "q" ? "w" : "q";
+  });
+  await page.keyboard.press(wrong);
+  await page.keyboard.press(wrong);
+  const at = await page.evaluate(() => (window as unknown as { __typing: { cursorIndex: number } }).__typing.cursorIndex);
+  expect(at).toBe(0); // the caret waits for the right key
+});
+
+test("opening a session and leaving uses nothing up", async ({ page }) => {
+  await onboard(page);
+  await page.goto("/session");
+  await expect(page.getByTestId("session-open")).toBeVisible();
+  await page.goto("/progress");
+  await expect(page.locator("tbody tr").filter({ hasText: "Session" })).toHaveCount(0);
 });

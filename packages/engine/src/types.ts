@@ -88,6 +88,10 @@ export interface Finding {
 }
 
 export interface Prescription {
+  /** Short name for the practice block while the plan runs. */
+  title: string;
+  /** strict: a wrong key stops the caret. Free unless set. */
+  policy?: 'free' | 'strict';
   findingCause: string;
   blockKind: BlockKind;
   stage: Stage;

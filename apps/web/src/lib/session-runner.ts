@@ -1,19 +1,23 @@
 import {
   analyzeBlock, applyGate, applyReview, blockBoundaryMessage, buildQueue, checkFatigue,
   CONFIG, configHash, createItem, ENGINE_VERSION, gateDecision, generate, geometricMean,
-  gradeFromObservations, handIkiRatio, initialCurriculumState, LiveAnalyzer, netWpm,
-  planSession, replanRemaining, SCORE_VERSION, sessionOpenMessage, stageFloorForWpm,
-  targetIkiFor, transitionFrequencies, updateComposite,
+  gradeFromObservations, handIkiRatio, joinChunks, LiveAnalyzer,
+  planSession, practisableLetters, replanRemaining, SCORE_VERSION, scoreRun, sessionOpenMessage, slowestKey,
+  speedTrace, stageFloorForWpm, targetIkiFor, transitionFrequencies, updateComposite, weakestKeys,
   type AnalyzedBlock, type BlockResult, type CurriculumState, type DiagnosisSnapshot,
-  type FindingCandidate, type PlannedBlock, type SessionPlan, type SrsItem, type Stage,
+  type FindingCandidate, type GeneratedText, type KeyInsight, type PlannedBlock, type Prescription,
+  type SessionPlan, type SrsItem, type Stage, type TracePoint,
 } from "@typing-trainer/engine";
 import { getLayout } from "@typing-trainer/content";
 import { runSessionAnalysis } from "./analysis-client";
 import {
-  completedSessions, db, getCurriculumState, getSettings, kvGet, kvSet,
+  completedSessions, db, getSettings, kvGet, kvSet,
   loadRetainedObservations, loadSrsItems, packKeystrokes, packObservations,
   saveCurriculumState, saveSettings, saveSrsItem, uuid, type AppSettings,
 } from "./db";
+import {
+  applyToBoard, currentWpm, goalOf, loadBoard, loadCurriculum, speedTests, unlockByPractice, type BoardChange,
+} from "./progress";
 import type { TypingController } from "./typing/controller";
 
 /**
@@ -38,6 +42,13 @@ export interface SessionOutcome {
   prevWpm: number | null;
   overall: number;
   prevOverall: number | null;
+  speedTestAccuracy: number | null;
+  /** Speed over the speed test, for the report's chart. */
+  trace: TracePoint[];
+  insight: KeyInsight | null;
+  board: BoardChange;
+  /** Letter that joined practice (lesson path only). */
+  unlocked: string | null;
 }
 
 interface PatternWindow {
@@ -46,7 +57,11 @@ interface PatternWindow {
   sessions: number[];
 }
 
-const CHUNK_CHARS = 220;
+interface ActivePlan {
+  /** Plans accepted before titles existed have none. */
+  prescription: Omit<Prescription, "title"> & { title?: string };
+  sessionsLeft: number;
+}
 
 export class SessionRunner {
   settings!: AppSettings;
@@ -57,7 +72,6 @@ export class SessionRunner {
   private layoutIdInternal = "qwerty-us";
   private startedAt = 0;
   private blocks: AnalyzedBlock[] = [];
-  private blockRows: Array<{ block: PlannedBlock; text: string; controllerData: ReturnType<TypingController["getKeystrokes"]>; wpm: number; accuracy: number; activeMs: number }> = [];
   private results: BlockResult[] = [];
   private remaining: PlannedBlock[] = [];
   private srsItems = new Map<string, SrsItem>();
@@ -69,6 +83,10 @@ export class SessionRunner {
   private chunkCounter = 0;
   private corpusFreqs: Map<string, number> = new Map();
   private startIkiByPattern = new Map<string, number>();
+  private mode = "autopilot";
+  private lastChunk: GeneratedText | null = null;
+  /** Sentences already shown this session; nothing comes round twice. */
+  private shown = new Set<string>();
   /** Test-only override: fixed active-ms budget per block (e2e). */
   blockBudgetMsOverride: number | null = null;
 
@@ -78,12 +96,12 @@ export class SessionRunner {
 
   /** Session length is fixed by CONFIG.planner.sessionMinutes — never a parameter. */
   async init(mode = "autopilot"): Promise<void> {
+    this.mode = mode;
     this.settings = await getSettings();
     this.layoutIdInternal = this.settings.layoutId;
     const layout = getLayout(this.layoutIdInternal);
 
-    this.curriculum =
-      (await getCurriculumState()) ?? initialCurriculumState(layout, (this.settings.startWpm ?? 0) >= 50);
+    this.curriculum = await loadCurriculum();
     const items = await loadSrsItems();
     for (const item of items) this.srsItems.set(item.pattern, item);
 
@@ -106,41 +124,44 @@ export class SessionRunner {
     // Enter the ladder at the user's measured level (§10.1): a 70 WPM typist
     // drills real words, not pseudo-words.
     const measuredWpm =
-      lastSnapshot?.sessionMetrics.wpmNet ??
-      (sessions.length > 0 ? (sessions[sessions.length - 1]!.wpmNet ?? null) : null) ??
-      this.settings.startWpm;
+      lastSnapshot?.sessionMetrics.wpmNet ?? currentWpm(this.settings, sessions);
 
+    const learning = this.curriculum.track === "foundations";
+    const { stats } = await loadBoard(this.settings);
     this.plan = planSession({
       snapshot: lastSnapshot,
       belowBar,
       srsQueue: queue,
       stageByPattern: this.curriculum.stageByPattern as Record<string, Stage>,
-      stageFloor: stageFloorForWpm(measuredWpm, this.curriculum.track === "foundations"),
+      stageFloor: stageFloorForWpm(measuredWpm, learning),
+      weakKeys: weakestKeys(stats, goalOf(this.settings), 3, {
+        includeUnmeasured: true,
+        ...(learning ? { among: practisableLetters(this.curriculum.unlockedChars) } : {}),
+      }),
+      ...(learning ? { visibility: "keyboard_faded" as const } : {}),
       profile: this.settings.typingProfile,
       seed: (Date.now() ^ this.sessionIndex * 7919) >>> 0,
       mode: mode as never,
     });
 
     // An accepted "Why am I stuck?" plan overrides the primary block (§14.3).
-    const activePlan = await kvGet<{
-      prescription: { targets: string[]; stage: Stage; minutes: number; note: string };
-      sessionsLeft: number;
-    }>("activePlan");
+    const activePlan = await kvGet<ActivePlan>("activePlan");
     if (activePlan && activePlan.sessionsLeft > 0) {
-      const primary = this.plan.blocks.find((b) => b.kind === "target");
+      const p = activePlan.prescription;
+      // Whatever practice was planned, a quick check included.
+      const primary = this.plan.blocks.find((b) => b.kind !== "test");
       if (primary) {
-        if (activePlan.prescription.targets.length > 0) {
-          primary.targets = [...activePlan.prescription.targets];
-        }
+        primary.kind = "target";
+        primary.targets = [...p.targets];
+        primary.policy = p.policy ?? "free";
+        primary.visibility = p.visibility;
         // A prescription may ask for isolating drills; never go below the
         // real-words floor (§10.1 minStage).
-        primary.stage = Math.max(CONFIG.content.minStage, activePlan.prescription.stage) as Stage;
-        primary.label = "Plan: " + activePlan.prescription.note.split(".")[0]!.slice(0, 48);
+        primary.stage = Math.max(CONFIG.content.minStage, p.stage) as Stage;
+        primary.label = p.title ?? "Your plan";
       }
-      await kvSet("activePlan", { ...activePlan, sessionsLeft: activePlan.sessionsLeft - 1 });
     }
     this.remaining = [...this.plan.blocks];
-    this.startedAt = Date.now();
 
     this.openMessage = sessionOpenMessage({
       lastFinding: lastSnapshot?.findings[0] ?? null,
@@ -153,12 +174,15 @@ export class SessionRunner {
       profile: this.settings.typingProfile, seed: 12345, difficulty: 0.5,
     });
     this.corpusFreqs = transitionFrequencies(ref.text, layout);
+  }
 
+  /** The row is written when something has been typed, not on page load. */
+  private async openRow(): Promise<void> {
     await db.sessions.put({
       id: this.sessionId,
       startedAt: this.startedAt,
       endedAt: null,
-      mode,
+      mode: this.mode,
       plannedMinutes: CONFIG.planner.sessionMinutes,
       engineVersion: ENGINE_VERSION,
       scoreVersion: SCORE_VERSION,
@@ -182,39 +206,58 @@ export class SessionRunner {
     return this.results.length + this.remaining.length;
   }
 
-  /** Initial text for the current block: two lookahead chunks (§13.2). */
+  /** Active-typing budget for the current block. */
+  get blockBudgetMs(): number {
+    return this.blockBudgetMsOverride ?? (this.currentBlock?.minutes ?? 1) * 60_000;
+  }
+
+  /**
+   * Initial text for the current block. Targeted blocks start with two
+   * lookahead chunks, since later ones may be re-targeted (§13.2); untargeted
+   * ones are generated whole.
+   */
   blockInitialText(): string {
     const block = this.currentBlock!;
+    if (this.startedAt === 0) this.startedAt = Date.now();
     this.liveTargets = [...block.targets];
     this.chunkCounter = 0;
+    this.lastChunk = null;
     this.live =
       block.targets.length > 0
         ? new LiveAnalyzer(block.targets.map((p) => ({ pattern: p, freq: this.corpusFreqs.get(p) ?? 0.01 })))
         : null;
-    return this.generateChunk(block) + " " + this.generateChunk(block);
+    return block.targets.length > 0
+      ? this.nextChunk(block) + this.nextChunk(block)
+      : this.nextChunk(block, CONFIG.live.fullTextChars);
   }
 
-  private generateChunk(block: PlannedBlock): string {
+  /** The next stretch of text, with its joiner in front when one is needed. */
+  private nextChunk(block: PlannedBlock, length: number = CONFIG.live.chunkChars): string {
     this.chunkCounter++;
     const allowed =
       this.curriculum.track === "foundations"
         ? new Set([...this.curriculum.unlockedChars])
         : undefined;
-    return generate({
+    const chunk = generate({
       stage: block.stage,
       targets: block.kind === "test" || block.kind === "warmup" ? [] : this.liveTargets,
-      length: CHUNK_CHARS,
+      length,
       profile: block.profile,
       seed: block.seed + this.chunkCounter * 101,
       difficulty: 0.5,
+      exclude: this.shown,
       ...(allowed ? { allowedChars: allowed } : {}),
-    }).text;
+    });
+    for (const u of chunk.used) this.shown.add(u);
+    const joiner = this.lastChunk ? joinChunks(this.lastChunk, chunk) : "";
+    this.lastChunk = chunk;
+    return joiner + chunk.text;
   }
 
   /**
    * Drive a running block: top up the lookahead buffer, feed the live
-   * analyzer, and end the block when its time budget is spent. Called from
-   * the page on a ~500 ms interval — never from the input path.
+   * analyzer. Called on a ~500 ms beat, never from the input path; the time
+   * budget itself is the stage's job.
    */
   tick(controller: TypingController, lastBatchFrom: number): number {
     const block = this.currentBlock;
@@ -236,13 +279,7 @@ export class SessionRunner {
 
     // Lookahead buffer (§13.2): visible text never mutates, we only append.
     if (controller.remainingChars < CONFIG.live.lookaheadChars + 50) {
-      controller.appendText(" " + this.generateChunk(block));
-    }
-
-    // Time budget: end at the next word boundary.
-    const budget = this.blockBudgetMsOverride ?? block.minutes * 60_000;
-    if (controller.activeMs >= budget) {
-      controller.requestFinish();
+      controller.appendText(this.nextChunk(block));
     }
     return lastBatchFrom;
   }
@@ -256,14 +293,8 @@ export class SessionRunner {
     const analyzed = analyzeBlock(keystrokes, layout, text);
     this.blocks.push(analyzed);
 
-    const correctChars = analyzed.keystrokes.filter((k) => k.correct && !k.isCorrection).length;
-    const attempts = new Map<number, boolean>();
-    for (const k of analyzed.keystrokes) {
-      if (!k.isCorrection && !attempts.has(k.index)) attempts.set(k.index, k.correct);
-    }
-    const accuracy =
-      attempts.size > 0 ? [...attempts.values()].filter(Boolean).length / attempts.size : 1;
-    const wpm = netWpm(correctChars, analyzed.activeMs);
+    if (this.results.length === 0) await this.openRow();
+    const { wpm, accuracy } = scoreRun(analyzed);
     if (block.scored) this.blockWpms.push(wpm);
 
     // SRS grading of the block's targets (§9.3) + pattern windows for gates.
@@ -370,9 +401,9 @@ export class SessionRunner {
     // Speed test WPM: the only trend metric (§12.2 invariant).
     const testResult = this.results.find((r) => r.kind === "test");
     const speedTestWpm = testResult?.wpmNet ?? null;
-
-    const prevSessions = await completedSessions();
-    const prevWpm = prevSessions.length > 0 ? prevSessions[prevSessions.length - 1]!.speedTestWpm : null;
+    const speedTestAccuracy = testResult?.accuracy ?? null;
+    const testBlock = this.blocks[this.results.findIndex((r) => r.kind === "test")] ?? null;
+    const prevWpm = speedTests(await completedSessions()).at(-1)?.speedTestWpm ?? null;
     const prevOverall = (await kvGet<number>("overall")) ?? null;
     const overall = updateComposite(prevOverall, snap.skillProfile.overall);
 
@@ -410,6 +441,7 @@ export class SessionRunner {
       corrections: snap.sessionMetrics.corrections,
       activeMs: snap.sessionMetrics.activeMs,
       speedTestWpm,
+      speedTestAccuracy,
       snapshot: snap,
     });
     await db.observations.put(packObservations(this.sessionId, this.sessionIndex, result.observations));
@@ -424,8 +456,20 @@ export class SessionRunner {
     if (this.settings.startWpm === null && speedTestWpm !== null) {
       await saveSettings({ startWpm: Math.round(speedTestWpm) });
     }
+    const activePlan = await kvGet<ActivePlan>("activePlan");
+    if (activePlan && activePlan.sessionsLeft > 0) {
+      await kvSet("activePlan", { ...activePlan, sessionsLeft: activePlan.sessionsLeft - 1 });
+    }
 
-    return { sessionId: this.sessionId, snapshot: snap, speedTestWpm, prevWpm, overall, prevOverall };
+    const board = await applyToBoard(this.blocks, this.settings);
+    const unlocked = await unlockByPractice(this.settings);
+
+    return {
+      sessionId: this.sessionId, snapshot: snap, speedTestWpm, prevWpm, overall, prevOverall,
+      speedTestAccuracy, board, unlocked,
+      trace: testBlock ? speedTrace(testBlock) : [],
+      insight: testBlock ? slowestKey(testBlock) : null,
+    };
   }
 }
 

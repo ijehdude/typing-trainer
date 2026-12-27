@@ -78,6 +78,26 @@ describe('Autopilot planner (PRD §12)', () => {
     expect(probe!.targets).toContain('p');
   });
 
+  it('practises the weakest keys, in words, until a finding is confirmed', () => {
+    const plan = planSession({
+      snapshot: fakeSnapshot([]), weakKeys: ['q', 'z', 'x'], stageFloor: 4, profile: 'writer', seed: 5,
+    });
+    const practice = plan.blocks[0]!;
+    expect(practice.targets).toEqual(['q', 'z', 'x']);
+    expect(practice.stage).toBe(CONFIG.content.minStage);
+    expect(practice.label).toBe('Weak keys: Q, Z, X');
+    // A confirmed finding outranks them.
+    const found = planSession({
+      snapshot: fakeSnapshot([finding('bigram:io', ['io'], 4.2)]), weakKeys: ['q'], profile: 'writer', seed: 5,
+    });
+    expect(found.blocks[0]!.targets).toEqual(['io']);
+  });
+
+  it('shows a faint keyboard in practice when asked, never in the speed test', () => {
+    const plan = planSession({ snapshot: null, visibility: 'keyboard_faded', profile: 'writer', seed: 5 });
+    expect(plan.blocks.map((b) => b.visibility)).toEqual(['keyboard_faded', 'keyboard_hidden']);
+  });
+
   it('SRS due patterns join the primary block', () => {
     const plan = planSession({
       snapshot: fakeSnapshot([finding('bigram:io', ['io'], 4.2)]),

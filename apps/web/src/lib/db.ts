@@ -33,6 +33,8 @@ export interface SessionRow {
   corrections: number | null;
   activeMs: number | null;
   speedTestWpm: number | null;
+  /** First-attempt accuracy of the speed test alone. Absent before v2. */
+  speedTestAccuracy?: number | null;
   snapshot: DiagnosisSnapshot | null;
   synced: 0 | 1;
 }
@@ -81,7 +83,29 @@ export interface KvRow {
   value: unknown;
 }
 
+/** Anything typed outside the training session (PRD §26). */
+export type RunKind =
+  | "lesson" | "practice" | "daily" | "outrun" | "downpour" | "flawless" | "reflex";
+
+export interface RunRow {
+  id: string;
+  kind: RunKind;
+  /** Lesson id, daily number, practised keys; "" where there is only one. */
+  ref: string;
+  at: number;
+  /** What the mode ranks by; higher is better except for reflex (ms). */
+  score: number;
+  wpm: number | null;
+  accuracy: number | null;
+  /** Characters standing correct. */
+  chars: number;
+  activeMs: number;
+  /** Active ms at which each character was passed (daily only). */
+  ghost?: number[];
+}
+
 export const db = new Dexie("typing-trainer") as Dexie & {
+  runs: EntityTable<RunRow, "id">;
   sessions: EntityTable<SessionRow, "id">;
   blocks: EntityTable<BlockRow, "id">;
   observations: EntityTable<ObservationRow, "sessionId">;
@@ -95,6 +119,10 @@ db.version(1).stores({
   observations: "sessionId, sessionIndex",
   srs: "key, dueAt, state",
   kv: "key",
+});
+// v2 adds runs. Existing tables and rows are untouched.
+db.version(2).stores({
+  runs: "id, kind, at, [kind+ref]",
 });
 
 // --- codecs ---------------------------------------------------------------
@@ -160,7 +188,10 @@ export interface AppSettings {
   layoutId: string;
   typingProfile: "developer" | "writer" | "student" | "office" | "data_entry" | "gamer" | "competitive";
   goalWpm: number | null;
+  /** Null until measured by calibration or a speed test. */
   startWpm: number | null;
+  /** Chose the lesson path at the start: practice stays within learned letters. */
+  beginner: boolean;
   coachMode: "full" | "minimal";
   showHud: boolean;
   onboarded: boolean;
@@ -171,6 +202,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   typingProfile: "writer",
   goalWpm: null,
   startWpm: null,
+  beginner: false,
   coachMode: "full",
   showHud: false,
   onboarded: false,
@@ -190,9 +222,12 @@ export async function getSettings(): Promise<AppSettings> {
 }
 
 export async function saveSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
-  const next = { ...(await getSettings()), ...patch };
-  await kvSet("settings", next);
-  return next;
+  // One transaction, so two quick changes cannot overwrite each other.
+  return db.transaction("rw", db.kv, async () => {
+    const next = { ...(await getSettings()), ...patch };
+    await kvSet("settings", next);
+    return next;
+  });
 }
 
 export async function getCurriculumState(): Promise<CurriculumState | null> {
@@ -210,7 +245,9 @@ export async function loadRetainedObservations(
   layoutId: string,
   maxObs: number,
 ): Promise<Observation[]> {
-  const rows = await db.observations.orderBy("sessionIndex").reverse().limit(12).toArray();
+  // Lessons, dailies and arcade runs contribute rows too, so the row cap is
+  // generous and `maxObs` does the real limiting.
+  const rows = await db.observations.orderBy("sessionIndex").reverse().limit(200).toArray();
   const out: Observation[] = [];
   for (const row of rows.reverse()) {
     out.push(...unpackObservations(row, layoutId));

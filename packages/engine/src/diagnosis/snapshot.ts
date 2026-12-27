@@ -2,8 +2,8 @@ import type { Layout } from '@typing-trainer/content';
 import type { AnalyzedBlock } from '../capture/analyze';
 import { CONFIG, type EngineConfig } from '../config';
 import {
-  backspaceRate, consistencyScore, correctionTimePct, firstAttemptAccuracy,
-  mean, netWpm, perSecondWpm, rawWpm,
+  backspaceRate, consistencyScore, correctionTimePct,
+  mean, netWpm, perSecondWpm, rawWpm, sessionAccuracy, settledCorrectChars,
 } from '../metrics/index';
 import { analyzeHesitations } from '../model/hesitations';
 import { extractObservations, type Observation } from '../model/observations';
@@ -58,7 +58,7 @@ export function analyzeSession(
   const hesitations = analyzeHesitations(params, window, cfg);
 
   // --- session metrics ----------------------------------------------------
-  const correctChars = allKeystrokes.filter((k) => k.correct && !k.isCorrection).length;
+  const correctChars = blocks.reduce((s, b) => s + settledCorrectChars(b.keystrokes), 0);
   const allChars = allKeystrokes.filter((k) => !k.isCorrection).length;
   const activeMs = blocks.reduce((s, b) => s + b.activeMs, 0);
   const perSecond = blocks.flatMap((b) => perSecondWpm(b));
@@ -71,7 +71,7 @@ export function analyzeSession(
   const sessionMetrics: SessionMetrics = {
     wpmNet: wpmNetV,
     wpmRaw: rawWpm(allChars, activeMs),
-    accuracy: firstAttemptAccuracy(allKeystrokes),
+    accuracy: sessionAccuracy(blocks),
     consistency,
     rhythm,
     hesitationRate: hesitations.rate,

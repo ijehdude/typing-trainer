@@ -13,7 +13,11 @@ import { MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT } from "@typing-trainer/engine";
  * text never mutates; adaptation only changes what has not yet been created.
  */
 
-export type InputPolicy = "free" | "strict";
+/**
+ * free: errors stay and the caret moves on. strict: the caret waits for the
+ * right key. sudden: the first error ends the run (Flawless).
+ */
+export type InputPolicy = "free" | "strict" | "sudden";
 
 export interface ControllerOptions {
   targetText: string;
@@ -23,13 +27,20 @@ export interface ControllerOptions {
   onProgress?: (typedChars: number, totalChars: number) => void;
   onComplete?: () => void;
   onPauseChange?: (paused: boolean) => void;
-  /** Called on the rAF path every `batchSize` keystrokes (live loop, §13.1). */
-  onBatch?: (count: number) => void;
-  batchSize?: number;
+  /** rAF path, once per keystroke since the last frame: sound and key echo. */
+  onStroke?: (code: string, correct: boolean, correction: boolean) => void;
+  /** First keystroke of the block (rAF path). */
+  onStart?: () => void;
 }
 
 const CAPACITY = 1 << 15;       // keystroke ring buffer
 const TEXT_CAPACITY = 1 << 14;  // max chars in a block
+/**
+ * Spans exist only this far past the caret. Text beyond it is off screen, and
+ * a long passage laid out in full would make every line change expensive.
+ */
+const SPAN_AHEAD = 500;
+const SPAN_BATCH = 250;
 
 const enum Flag {
   Correct = 1,
@@ -62,9 +73,15 @@ export class TypingController {
   private paused = false;
   private composing = false;
   private done = false;
+  private failedAt = -1;          // sudden policy: position of the fatal error
   private escapeArmed = false;    // Esc then Tab leaves the field (§21.5)
   private finishRequested = false; // time-based blocks end at a word boundary
   private lastT = 0;
+
+  // Running totals for the live display; O(1) per keystroke.
+  private okNow = 0;              // positions standing correct
+  private attempts = 0;
+  private misses = 0;
 
   /** Active typing time, pauses excluded (incremental, §6.2 rule 4). */
   activeMs = 0;
@@ -74,6 +91,11 @@ export class TypingController {
   private scrollEl: HTMLElement | null = null;
   private spanHost: HTMLElement | null = null;
   private lastKeydownT = 0;
+  private emitted = 0;            // keystrokes already passed to onStroke
+  private goneUpTo = 0;           // chars overtaken by the chaser
+  private pitch = 0;              // line height, px
+  private originTop = 0;
+  private resizeObs: ResizeObserver | null = null;
 
   /** keystroke→paint latencies (ms) for the CI harness (Appendix B). */
   readonly paintLatencies: number[] = [];
@@ -93,14 +115,20 @@ export class TypingController {
     this.caretEl = caretEl;
     this.scrollEl = scrollEl;
     this.spans = [];
-    for (let i = 0; i < this.target.length; i++) {
-      this.createSpan(i);
-    }
+    this.growSpans(SPAN_AHEAD + SPAN_BATCH);
+    // Line height and wrapping change with the window and the text size.
+    this.resizeObs = new ResizeObserver(() => {
+      this.pitch = 0;
+      this.scheduleRender();
+    });
+    this.resizeObs.observe(spanHost.parentElement ?? spanHost);
     this.scheduleRender();
   }
 
   detach(): void {
+    this.resizeObs?.disconnect();
     this.spanHost?.replaceChildren();
+    this.spanHost = null; // a frame may still be scheduled; it must draw nothing
     this.spans = [];
   }
 
@@ -109,8 +137,15 @@ export class TypingController {
     span.className = "tc-pending";
     span.dataset["ch"] = String(i);
     span.textContent = this.target[i]!;
+    // Enter has no glyph of its own; CSS draws one from this attribute.
+    if (this.target[i] === "\n") span.dataset["nl"] = "1";
     this.spanHost!.appendChild(span);
     this.spans.push(span);
+  }
+
+  private growSpans(upTo: number): void {
+    const end = Math.min(this.target.length, upTo);
+    for (let i = this.spans.length; i < end; i++) this.createSpan(i);
   }
 
   /** Append text beyond what exists — never touches already-created spans. */
@@ -118,11 +153,15 @@ export class TypingController {
     const start = this.target.length;
     const room = TEXT_CAPACITY - start;
     if (room <= 0) return;
-    const added = text.slice(0, room);
-    this.target += added;
-    if (this.spanHost) {
-      for (let i = start; i < this.target.length; i++) this.createSpan(i);
-    }
+    this.target += text.slice(0, room);
+    this.scheduleRender(); // spans are created on the rAF path as needed
+  }
+
+  /** End the block now, wherever the caret is (the chaser caught up). */
+  stop(): void {
+    if (this.done) return;
+    this.done = true;
+    this.scheduleRender();
   }
 
   /** Finish the block at the next word boundary (time-based blocks). */
@@ -136,6 +175,20 @@ export class TypingController {
 
   get isDone(): boolean {
     return this.done;
+  }
+
+  /** Net WPM so far, for the live display only; reports are scored later. */
+  get liveWpm(): number {
+    return this.activeMs > 0 ? (this.okNow / 5) / (this.activeMs / 60_000) : 0;
+  }
+
+  get liveAccuracy(): number {
+    return this.attempts > 0 ? 1 - this.misses / this.attempts : 1;
+  }
+
+  /** Sudden policy: where the run ended, or -1. */
+  get failedIndex(): number {
+    return this.failedAt;
   }
 
   get keystrokeCount(): number {
@@ -163,9 +216,13 @@ export class TypingController {
   handleKeydown = (e: KeyboardEvent): void => {
     if (this.done || this.composing) return;
     if (typeof document !== "undefined" && document.hidden) return; // §6.2 rule 5
-    if (e.ctrlKey || e.metaKey || e.altKey) return; // let shortcuts through
-
     let key = e.key;
+    // Ctrl/Alt/Cmd+Backspace deletes the word, as it does everywhere else.
+    const wordDelete = key === "Backspace" && (e.ctrlKey || e.metaKey || e.altKey);
+    // AltGr reports ctrl+alt with the character it produced; that is typing.
+    const altGr = e.getModifierState("AltGraph") && key.length === 1;
+    if ((e.ctrlKey || e.metaKey || e.altKey) && !wordDelete && !altGr) return; // let shortcuts through
+
     if (key === "Escape") {
       this.escapeArmed = true;
       return;
@@ -189,7 +246,14 @@ export class TypingController {
 
     const i = this.count & (CAPACITY - 1);
     const isBackspace = key === "Backspace";
-    const index = isBackspace ? (this.cursor > 0 ? this.cursor - 1 : 0) : this.cursor;
+    let index = this.cursor;
+    if (isBackspace && index > 0) {
+      index--;
+      if (wordDelete) {
+        while (index > 0 && this.target.charCodeAt(index) === 32) index--;
+        while (index > 0 && this.target.charCodeAt(index - 1) !== 32) index--;
+      }
+    }
     const expected = this.target.charCodeAt(index); // NaN-safe int compare
     const correct = !isBackspace && key.charCodeAt(0) === expected && key.length === 1;
 
@@ -202,19 +266,29 @@ export class TypingController {
     this.bufMods[i] =
       (e.shiftKey ? MOD_SHIFT : 0) | (e.ctrlKey ? MOD_CTRL : 0) | (e.altKey ? MOD_ALT : 0) | (e.metaKey ? MOD_META : 0);
     this.count++;
+    if (!isBackspace) {
+      this.attempts++;
+      if (correct) this.okNow++;
+      else this.misses++;
+    }
 
     if (isBackspace) {
-      if (this.cursor > 0) {
+      while (this.cursor > index) {
         this.cursor--;
+        if (this.posState[this.cursor] === 1) this.okNow--;
         this.posState[this.cursor] = 0;
         this.posTyped[this.cursor] = "";
         this.markDirty(this.cursor);
       }
-    } else if (correct || this.opts.policy === "free") {
+    } else if (correct || this.opts.policy !== "strict") {
       this.posState[this.cursor] = correct ? 1 : 2;
       this.posTyped[this.cursor] = key;
       this.markDirty(this.cursor);
       this.cursor++;
+      if (!correct && this.opts.policy === "sudden") {
+        this.failedAt = this.cursor - 1;
+        this.done = true;
+      }
       const atBoundary = this.finishRequested && (key === " " || key === "\n");
       if (this.cursor >= this.target.length || atBoundary) this.done = true;
     } else {
@@ -271,10 +345,15 @@ export class TypingController {
     requestAnimationFrame(this.render);
   }
 
-  private lastBatchAt = 0;
+  /** Swap a span's glyph only when it changes: text writes force layout. */
+  private paint(span: HTMLElement, cls: string, text: string): void {
+    if (span.className !== cls) span.className = cls;
+    if (span.textContent !== text) span.textContent = text;
+  }
 
   private render = (): void => {
     this.rafScheduled = false;
+    if (!this.spanHost) return;
     const showErrors = this.opts.showErrors;
 
     for (let d = 0; d < this.dirtyCount; d++) {
@@ -282,34 +361,38 @@ export class TypingController {
       const span = this.spans[idx];
       if (!span) continue;
       const state = this.posState[idx];
+      const want = this.target[idx]!;
       if (state === 1) {
-        span.className = "tc-ok";
-        span.textContent = this.target[idx]!;
+        this.paint(span, "tc-ok", want);
       } else if (state === 2 && showErrors) {
-        span.className = "tc-err";
-        // Show the typed character, not the expected one (§18.5).
+        // Show the typed character, not the expected one (§18.5). Spaces and
+        // line ends keep their own glyph, or the line would re-wrap mid-type.
         const typed = this.posTyped[idx]!;
-        span.textContent = typed === "\n" || typed === "\t" || typed === " " ? this.target[idx]! : typed;
+        const fixed = want === " " || want === "\n" || typed === "\n" || typed === "\t" || typed === " ";
+        this.paint(span, "tc-err", fixed ? want : typed);
       } else if (state === 2) {
-        span.className = "tc-ok"; // blind mode: no live feedback
-        span.textContent = this.target[idx]!;
+        this.paint(span, "tc-ok", want); // blind mode: no live feedback
       } else {
-        span.className = "tc-pending";
-        span.textContent = this.target[idx]!;
+        this.paint(span, "tc-pending", want);
       }
     }
     this.dirtyCount = 0;
 
+    if (this.spans.length < this.target.length && this.spans.length - this.cursor < SPAN_AHEAD) {
+      this.growSpans(this.cursor + SPAN_AHEAD + SPAN_BATCH);
+    }
+
     // Caret + line scroll (layout reads are allowed here, never in keydown).
-    const cur = this.spans[Math.min(this.cursor, this.spans.length - 1)];
-    if (cur && this.caretEl && this.scrollEl) {
-      const left = cur.offsetLeft;
-      const top = cur.offsetTop;
-      this.caretEl.style.transform = `translate(${left}px, ${top}px)`;
-      const lineH = cur.offsetHeight || 1;
-      const line = Math.round(top / lineH);
-      const scrollLine = Math.max(0, line - 1); // previous line stays visible (§18.5)
-      this.scrollEl.style.transform = `translateY(${-scrollLine * lineH}px)`;
+    if (this.caretEl && this.scrollEl && this.spans.length > 0) {
+      if (this.pitch === 0) {
+        this.pitch = parseFloat(getComputedStyle(this.scrollEl).lineHeight) || 1;
+        this.originTop = this.spans[0]!.offsetTop;
+      }
+      this.moveTo(this.caretEl, this.cursor);
+      const cur = this.spans[Math.min(this.cursor, this.spans.length - 1)]!;
+      const line = Math.round((cur.offsetTop - this.originTop) / this.pitch);
+      // The previous line stays visible above the current one (§18.5).
+      this.scrollEl.style.transform = `translateY(${-Math.max(0, line - 1) * this.pitch}px)`;
     }
 
     if (this.lastKeydownT > 0) {
@@ -317,15 +400,44 @@ export class TypingController {
       this.lastKeydownT = 0;
     }
 
-    const batchSize = this.opts.batchSize ?? 8;
-    if (this.opts.onBatch && this.count - this.lastBatchAt >= batchSize) {
-      this.lastBatchAt = this.count;
-      this.opts.onBatch(this.count);
+    if (this.emitted < this.count) {
+      if (this.emitted === 0) this.opts.onStart?.();
+      for (; this.emitted < this.count; this.emitted++) {
+        const i = this.emitted & (CAPACITY - 1);
+        const flags = this.bufFlags[i]!;
+        this.opts.onStroke?.(this.bufCode[i]!, (flags & Flag.Correct) !== 0, (flags & Flag.Correction) !== 0);
+      }
     }
 
     this.opts.onProgress?.(this.cursor, this.target.length);
-    if (this.done) this.opts.onComplete?.();
+    if (this.done && !this.completed) {
+      this.completed = true;
+      this.opts.onComplete?.();
+    }
   };
+
+  private completed = false;
+
+  /**
+   * Put a caret-like element at a character position; fractions glide between
+   * neighbours. For the ghost and the chaser, on the caller's rAF loop.
+   */
+  moveTo(el: HTMLElement, pos: number): void {
+    const i = Math.max(0, Math.min(this.spans.length, Math.floor(pos)));
+    const span = this.spans[Math.min(i, this.spans.length - 1)];
+    if (!span) return;
+    let x = span.offsetLeft;
+    const w = span.offsetWidth;
+    if (i >= this.spans.length) x += w; // past the last character
+    else x += w * Math.max(0, Math.min(1, pos - i));
+    el.style.transform = `translate(${x}px, ${span.offsetTop}px)`;
+  }
+
+  /** Fade characters the chaser has passed. Monotonic, so work per frame is tiny. */
+  markGone(pos: number): void {
+    const end = Math.min(this.spans.length, Math.floor(pos));
+    for (; this.goneUpTo < end; this.goneUpTo++) this.spans[this.goneUpTo]!.dataset["gone"] = "1";
+  }
 
   /** Materialize keystrokes [from, count) — off the hot path. */
   getKeystrokesSince(from: number): Keystroke[] {

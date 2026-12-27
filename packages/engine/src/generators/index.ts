@@ -23,6 +23,12 @@ export interface GeneratorRequest {
   profile?: TypingProfileId;
   difficulty?: number; // 0..1
   seed: number;
+  /**
+   * Stage 4–5 sentences/passages already shown this block. Consecutive
+   * lookahead chunks are generated separately, so without this the same
+   * passage can come round twice in a minute.
+   */
+  exclude?: ReadonlySet<string>;
 }
 
 export interface GeneratedText {
@@ -31,27 +37,51 @@ export interface GeneratedText {
   targetOccurrences: number;
   /** Achieved occurrences per 100 chars. */
   density: number;
+  /** Whole sentences/passages used (stages 4–5), to feed back as `exclude`. */
+  used: string[];
+  /** Text begins / ends with a line of code or data, so Enter belongs there. */
+  lineStart: boolean;
+  lineEnd: boolean;
+}
+
+/** Join separately generated chunks the way one longer chunk would read. */
+export function joinChunks(a: GeneratedText, b: GeneratedText): string {
+  return a.lineEnd || b.lineStart ? '\n' : ' ';
 }
 
 export function generate(req: GeneratorRequest, cfg: EngineConfig = CONFIG): GeneratedText {
   const rng = createRng(req.seed);
   let text: string;
+  let used: string[] = [];
+  let lineStart = false;
+  let lineEnd = false;
   switch (req.stage) {
     case 0: text = drillStage(req, rng); break;
     case 1: text = syntheticStage(req, rng, cfg); break;
     case 2: text = wordsStage(req, rng, cfg, false); break;
     case 3: text = wordsStage(req, rng, cfg, true); break;
-    case 4: text = sentencesStage(req, rng, cfg); break;
-    case 5: text = proseStage(req, rng); break;
+    case 4: ({ text, used } = sentencesStage(req, rng, cfg)); break;
+    case 5: ({ text, used, lineStart, lineEnd } = proseStage(req, rng)); break;
   }
-  text = text.slice(0, Math.max(req.length, 1)).trimEnd();
+  // Word stages trim to length at a word boundary. Sentences and passages are
+  // never cut: a line that stops mid-word is the clearest sign of a machine.
+  if (req.stage <= 3) text = trimToWord(text, req.length);
   const occ = countOccurrences(text, req.targets);
   return {
     text,
     stage: req.stage,
     targetOccurrences: occ,
     density: text.length > 0 ? (occ / text.length) * 100 : 0,
+    used,
+    lineStart,
+    lineEnd,
   };
+}
+
+function trimToWord(text: string, length: number): string {
+  if (text.length <= length) return text.trimEnd();
+  const cut = text.lastIndexOf(' ', length);
+  return cut > 0 ? text.slice(0, cut) : text.slice(0, length);
 }
 
 export function countOccurrences(text: string, targets: readonly string[]): number {
@@ -254,17 +284,20 @@ function wordsStage(req: GeneratorRequest, rng: Rng, cfg: EngineConfig, phrases:
 
 // --- Stage 4: sentences ---------------------------------------------------
 
-function sentencesStage(req: GeneratorRequest, rng: Rng, cfg: EngineConfig): string {
+function sentencesStage(
+  req: GeneratorRequest, rng: Rng, cfg: EngineConfig,
+): { text: string; used: string[] } {
   // Prefer real corpus sentences containing targets; fall back to
   // capitalized word-stage lines with punctuation.
   const sentences = [...corpusByDomain('prose'), ...corpusByDomain('general')]
     .flatMap((c) => c.text.split(/(?<=[.!?])\s+/))
-    .filter((s) => s.length >= 25 && s.length <= 200);
+    .filter((s) => s.length >= 25 && s.length <= 200 && !req.exclude?.has(s));
   const scored = sentences
     .map((s) => ({ s, score: countOccurrences(s, req.targets) / s.length }))
     .sort((a, b) => b.score - a.score);
 
   const out: string[] = [];
+  const usedSentences: string[] = [];
   let len = 0;
   const used = new Set<number>();
   // Take the best-matching half deterministically, shuffled by seed.
@@ -275,23 +308,33 @@ function sentencesStage(req: GeneratorRequest, rng: Rng, cfg: EngineConfig): str
     used.add(idx);
     const s = top[idx]!.s;
     out.push(s);
+    usedSentences.push(s);
     len += s.length + 1;
   }
   if (len < req.length) {
     const filler = wordsStage({ ...req, length: req.length - len }, rng, cfg, false);
     if (filler.length > 0) out.push(filler.charAt(0).toUpperCase() + filler.slice(1) + '.');
   }
-  return out.join(' ');
+  return { text: out.join(' '), used: usedSentences };
 }
 
 // --- Stage 5: real-world prose (selection, not injection) -----------------
 
-function proseStage(req: GeneratorRequest, rng: Rng): string {
+function isLineBased(domain: Domain): boolean {
+  return domain.startsWith('code_') || domain === 'terminal' || domain === 'data_entry';
+}
+
+function proseStage(
+  req: GeneratorRequest, rng: Rng,
+): { text: string; used: string[]; lineStart: boolean; lineEnd: boolean } {
   const mix = PROFILE_MIX[req.profile ?? 'writer'];
   const domains = Object.entries(mix) as Array<[Domain, number]>;
-  const out: string[] = [];
+  let lineStart = false;
+  let lineBased = false;
   let len = 0;
-  const usedTexts = new Set<string>();
+  const usedTexts = new Set<string>(req.exclude);
+  const picked: string[] = [];
+  let text = '';
   let guard = 0;
   while (len < req.length && guard++ < 40) {
     const domain = domains[rng.weightedIndex(domains.map(([, w]) => w))]![0];
@@ -308,8 +351,12 @@ function proseStage(req: GeneratorRequest, rng: Rng): string {
     });
     const chosen = scored[rng.weightedIndex(scored.map((s) => s.score))]!.c;
     usedTexts.add(chosen.text);
-    out.push(chosen.text);
+    picked.push(chosen.text);
+    // Prose runs on with a space; only code and terminal lines end in Enter.
+    text += (text === '' ? '' : lineBased || isLineBased(domain) ? '\n' : ' ') + chosen.text;
+    lineBased = isLineBased(domain);
+    if (picked.length === 1) lineStart = lineBased;
     len += chosen.text.length + 1;
   }
-  return out.join('\n');
+  return { text, used: picked, lineStart, lineEnd: lineBased };
 }

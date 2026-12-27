@@ -49,6 +49,7 @@ Anything explicitly deferred is marked **[V2]** or **[V3]** and specified only t
 23. [Roadmap and acceptance criteria](#23-roadmap-and-acceptance-criteria)
 24. [Risks and open questions](#24-risks-and-open-questions)
 25. [Appendices](#25-appendices)
+26. [The board, lessons, games and the daily passage](#26-the-board-lessons-games-and-the-daily-passage)
 
 ---
 
@@ -1747,6 +1748,66 @@ interface TypistProfile {
 ### Appendix D — Glossary of engine constants
 
 All constants marked ⚙️ in this document live in `packages/engine/src/config.ts` as a single exported, typed, frozen object with a `configHash()` function. Changing any value bumps the hash, which is stored on every session, which is what makes historical comparisons honest after a tuning change.
+
+---
+
+## 26. The board, lessons, games and the daily passage
+
+Added after V1. Where this section and an earlier one disagree, this one wins.
+
+### 26.1 Why
+
+The engine could diagnose a typist, but nothing about using it made anyone want to come back tomorrow. This section adds a visible thing to build, a way in for people who cannot touch-type yet, and short games. None of it may weaken the honesty rules: every reward is a measurement (§2.4), and the 1-minute speed test stays the only trend metric (§12.2).
+
+### 26.2 The board: key mastery
+
+The keyboard is the progress bar. Every key starts as a bare switch and earns a keycap from measured speed and accuracy on that key, relative to the user's own goal.
+
+| Level | Cap | Needs |
+|---|---|---|
+| 0 | bare switch | fewer than `4` ⚙️ clean presses |
+| 1 | measured | `4` clean presses; higher levels need `8` ⚙️ |
+| 2–4 | steady, quick, at goal | the accuracy and share-of-goal bars in `mastery.levelBars` ⚙️ |
+
+- Speed per key is the EWMA of log-IKI onto it; accuracy is the EWMA of first-attempt correctness. Everything typed anywhere counts: sessions, practice, lessons, passages and passage-based games.
+- **Levels are held through small dips.** A key keeps its level until it falls `2` ⚙️ points of accuracy or `8`% ⚙️ of speed below the bar, so a key hovering on a bar is rewarded once and not every session. Real drops are reported in the same sentence as rises.
+- Changing the goal measures every key afresh.
+- People upgrading from an earlier version have their board rebuilt from stored keystrokes.
+- Until a finding is confirmed (§7.7), the practice minute goes to the weakest keys, in real words.
+
+### 26.3 Lessons
+
+A map, not a rail: all lessons are open and one is recommended. Key lessons introduce about two letters at a time in the layout's own unlock order, by pressing them on the board and then using them in real words. There are no `fff jjj` drills and no invented words (§10.1 `minStage`). A group of new letters is only introduced once enough real words can be made with it.
+
+- One to three marks, for accuracy only: `90`, `95` and `98`% ⚙️.
+- One mark on a key lesson unlocks its letters for practice (§11.2). The restriction to learned letters applies only to people who said at set-up that they look at the keys; anyone who completed the calibration has the whole alphabet.
+- While someone is on the lesson path, the practice minute shows a faint keyboard (`keyboard_faded`, §16.2). The speed test never does.
+
+### 26.4 Games
+
+Each isolates one skill and scales from the user's measured speed.
+
+| Game | Skill | Rule | Ranked by |
+|---|---|---|---|
+| Outrun | holding speed | a chasing caret passes the user's own speed after `35` ⚙️ s and keeps accelerating | characters |
+| Downpour | reading ahead | falling words; levels rise every `8` ⚙️ s | points |
+| Flawless | accuracy | the first wrong key ends the run; the text steps up from words to literature | clean characters |
+| Reflex | key location | `30` ⚙️ letters on an unlabelled board | median ms, lower wins |
+
+Outrun and Downpour runs must end in 40 to 90 seconds for a player typing at their measured speed, from 20 to 110 WPM; `test/arcade.test.ts` checks this with simulated players. Game results never enter the trend.
+
+### 26.5 The daily passage
+
+One public-domain passage per local calendar date, the same for everyone, with no server involved. A second attempt races a recorded caret of the day's best. The shareable result is text only.
+
+### 26.6 Changes to earlier sections
+
+- **Calibration (§18.2) carries no speed test.** Its text is built for letter coverage and reads slower than prose, so counting it made everyone's first real test look like a gain.
+- **Net WPM (§6.4) counts characters left standing.** Deleting and retyping a letter no longer counts twice. `SCORE_VERSION` is 2; results for people who correct a lot read slightly lower than before.
+- **Weekly streaks (§17.5) count days with any practice,** games and lessons included.
+- **"Why am I stuck?" plans (§14.3)** run inside the one practice minute, and their rules (a caret that waits for the right key, a faded keyboard) now reach the session.
+- `/dashboard` is now `/progress`; the old address redirects.
+- Lessons, games and board levels live only in the browser. They are in the export (§22.2) but not in cloud sync yet.
 
 ---
 

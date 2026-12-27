@@ -12,7 +12,17 @@ export default defineConfig({
     baseURL: externalBaseUrl ?? "http://localhost:3000",
     trace: "on-first-retry",
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  projects: [
+    // Measures frame times, so it runs alone and first.
+    { name: "timing", testMatch: "timing-fidelity.spec.ts", use: { ...devices["Desktop Chrome"] }, workers: 1 },
+    {
+      name: "chromium",
+      testIgnore: "timing-fidelity.spec.ts",
+      use: { ...devices["Desktop Chrome"] },
+      dependencies: ["timing"],
+      fullyParallel: true,
+    },
+  ],
   // Against a deployed URL there is nothing to boot locally.
   ...(externalBaseUrl
     ? {}

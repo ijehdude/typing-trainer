@@ -2,7 +2,7 @@ import { CONFIG, type EngineConfig } from '../config';
 import { mean, median } from '../metrics/index';
 import type { Observation } from '../model/observations';
 import type { ModelParams } from '../model/ridge';
-import type { HabitFlag, SessionMetrics, TradeoffCurve } from '../types';
+import type { HabitFlag, SessionMetrics, Stage, TradeoffCurve } from '../types';
 import type { TradeoffPoint } from '../model/tradeoff';
 
 /**
@@ -51,13 +51,14 @@ export function detectHabits(input: HabitInput, cfg: EngineConfig = CONFIG): Hab
         evidence: `You pause before ${worst.key}. Your average time onto ${worst.key} is ${Math.round(worst.ms)} ms, against ${Math.round(med)} ms for comparable keys. This pattern is consistent with visually searching for the key.`,
         metrics: { key: worst.key.charCodeAt(0), ratio: worst.ratio },
         remedy: {
+          title: `The ${worst.key.toUpperCase()} key`,
           findingCause: `key:${worst.key}`,
           blockKind: 'target',
-          stage: 0,
+          stage: CONFIG.content.minStage as Stage,
           targets: [worst.key],
-          minutes: 1.5,
+          minutes: CONFIG.planner.blockMinutes,
           visibility: 'keyboard_hidden',
-          note: `A 90-second ${worst.key} drill with the keyboard hidden.`,
+          note: `Real words with ${worst.key.toUpperCase()} in them, with the on-screen keyboard hidden.`,
         },
       });
     }
@@ -79,13 +80,14 @@ export function detectHabits(input: HabitInput, cfg: EngineConfig = CONFIG): Hab
         evidence: `Your ${slower} hand has run about ${pct}% slower than the other across your last ${sustained.length} sessions.`,
         metrics: { ratio },
         remedy: {
+          title: `The ${slower} hand`,
           findingCause: 'class:hand_imbalance',
           blockKind: 'target',
-          stage: 1,
+          stage: CONFIG.content.minStage as Stage,
           targets: [],
-          minutes: 4,
+          minutes: CONFIG.planner.blockMinutes,
           visibility: 'keyboard_hidden',
-          note: `Finger-independence drills weighted toward the ${slower} hand.`,
+          note: `Real words weighted toward the ${slower} hand.`,
         },
       });
     }
@@ -98,13 +100,15 @@ export function detectHabits(input: HabitInput, cfg: EngineConfig = CONFIG): Hab
       evidence: `You corrected ${Math.round(input.sessionMetrics.backspaceRate)} times per 100 characters this session — enough to cost real time.`,
       metrics: { per100: input.sessionMetrics.backspaceRate },
       remedy: {
+        title: 'No going back',
+        policy: 'strict',
         findingCause: 'class:backspace',
         blockKind: 'target',
         stage: 2,
         targets: [],
-        minutes: 5,
+        minutes: CONFIG.planner.blockMinutes,
         visibility: 'keyboard_hidden',
-        note: 'Strict-mode precision blocks a touch below your control speed.',
+        note: 'A wrong key stops the caret until the right one is pressed, so there is nothing to go back for.',
       },
     });
   }
@@ -119,13 +123,15 @@ export function detectHabits(input: HabitInput, cfg: EngineConfig = CONFIG): Hab
         evidence: `${Math.round(share * 100)}% of your typing ran above ${Math.round(input.tradeoff.vCollapse)} WPM, where your accuracy predictably collapses. Pushing speed here is what a plateau feels like from the inside.`,
         metrics: { share, vCollapse: input.tradeoff.vCollapse },
         remedy: {
+          title: 'Accuracy first',
+          policy: 'strict',
           findingCause: 'class:overdrive',
           blockKind: 'target',
           stage: 4,
           targets: [],
-          minutes: 5,
+          minutes: CONFIG.planner.blockMinutes,
           visibility: 'keyboard_hidden',
-          note: `Precision blocks paced at ${Math.max(20, Math.round(input.tradeoff.vControl - 5))} WPM to rebuild the ceiling from below.`,
+          note: `A wrong key stops the caret. Settle at about ${Math.max(20, Math.round(input.tradeoff.vControl - 5))} WPM and rebuild the ceiling from below.`,
         },
       });
     }

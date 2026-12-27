@@ -224,6 +224,32 @@ export function homeRowBaseline(stats: readonly CharStats[], layout: Layout): nu
   return ikis.length > 0 ? geometricMean(ikis) : 0;
 }
 
+/**
+ * Add letters to the unlocked alphabet, from a passed lesson or a met bar.
+ * Once every letter is in, Foundations is over for good (§11.2): practice text
+ * stops being restricted and the Control track begins.
+ */
+export function unlockLetters(state: CurriculumState, letters: readonly string[]): CurriculumState {
+  if (state.track !== 'foundations') return state;
+  const fresh = letters.filter((l) => /^[a-z]$/.test(l) && !state.unlockedChars.includes(l));
+  if (fresh.length === 0) return state;
+  const unlockedChars = state.unlockedChars + fresh.join('');
+  const all = 'abcdefghijklmnopqrstuvwxyz'.split('').every((c) => unlockedChars.includes(c));
+  return all ? leaveFoundations(state) : { ...state, unlockedChars };
+}
+
+export function leaveFoundations(state: CurriculumState): CurriculumState {
+  if (state.track !== 'foundations') return state;
+  const done = CURRICULUM.filter((u) => u.track === 'foundations').map((u) => u.id);
+  return {
+    ...state,
+    track: 'control',
+    unitId: 'weak-keys',
+    unlockedChars: 'abcdefghijklmnopqrstuvwxyz ,.',
+    completedUnits: [...new Set([...state.completedUnits, ...done])],
+  };
+}
+
 /** New-pattern candidates for the SRS queue from the current unit (§9.6). */
 export function newPatternCandidates(state: CurriculumState, layout: Layout): string[] {
   const unit = CURRICULUM.find((u) => u.id === state.unitId);

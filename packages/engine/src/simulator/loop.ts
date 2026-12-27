@@ -5,7 +5,7 @@ import { transitionFrequencies } from '../diagnosis/counterfactual';
 import { analyzeSession } from '../diagnosis/snapshot';
 import type { FindingCandidate } from '../diagnosis/findings';
 import { generate } from '../generators/index';
-import { geometricMean, netWpm } from '../metrics/index';
+import { geometricMean, netWpm, settledCorrectChars } from '../metrics/index';
 import type { Observation } from '../model/observations';
 import { planSession, replanRemaining, type BlockResult, type SessionPlan } from '../planner/index';
 import {
@@ -127,7 +127,7 @@ export function runTrainingLoop(opts: LoopOptions): SessionRecord[] {
       const analyzed = analyzeBlock(stream, layout, gen.text, cfg);
       blocks.push(analyzed);
 
-      const correctChars = analyzed.keystrokes.filter((k) => k.correct && !k.isCorrection).length;
+      const correctChars = settledCorrectChars(analyzed.keystrokes);
       const wpm = netWpm(correctChars, analyzed.activeMs);
       if (block.kind === 'test') speedTestWpm = wpm;
 
